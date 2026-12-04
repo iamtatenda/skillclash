@@ -1,5 +1,6 @@
 import { findCollisions, prepareSkillForSimilarity } from '../utils/similarity.js'
 import { extractTriggers } from '../parse/frontmatter.js'
+import { resolveFrontmatter } from '../parse/index.js'
 
 /**
  * Detect routing collisions between skills
@@ -10,9 +11,11 @@ export function detectCollisions(skills, options = {}) {
 
   // Prepare skills with triggers
   const preparedSkills = skills.map(skill => {
-    const triggers = extractTriggers(skill.frontmatter)
+    const frontmatter = resolveFrontmatter(skill)
+    const triggers = skill.triggers?.length ? skill.triggers : extractTriggers(frontmatter)
     return prepareSkillForSimilarity({
       ...skill,
+      frontmatter,
       triggers,
     })
   })
@@ -33,6 +36,10 @@ export function detectCollisions(skills, options = {}) {
     type: 'routing-collision',
     severity: c.similarity > 0.6 ? 'high' : c.similarity > 0.45 ? 'medium' : 'low',
     message: `Routing collision between "${c.skillA.relativePath}" and "${c.skillB.relativePath}" (similarity: ${(c.similarity * 100).toFixed(1)}%)`,
+    // A collision belongs to two files. Report both so the SARIF result carries
+    // two locations instead of guessing a file that does not exist.
+    paths: [c.skillA.relativePath, c.skillB.relativePath],
+    path: c.skillA.relativePath,
     skillA: {
       path: c.skillA.relativePath,
       triggers: c.skillA.triggers.map(t => ({ text: t.text, weight: t.weight, type: t.type })),

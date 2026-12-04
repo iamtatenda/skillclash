@@ -1,5 +1,5 @@
 import { readdir, stat } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
+import { join, resolve, relative } from 'node:path'
 
 // Default skill directory locations across agents
 export const DEFAULT_SKILL_DIRS = [
@@ -11,23 +11,28 @@ export const DEFAULT_SKILL_DIRS = [
 ]
 
 /**
- * Recursively walk a directory for .md files
+ * Recursively walk a directory for .md files.
+ *
+ * `rootDir` is resolved first: relative paths are sliced against a relative
+ * root otherwise, which produces absolute paths wearing relativePath's clothes
+ * and breaks SARIF artifact URIs (`--root .` is the common case).
  */
 export async function walkSkills(rootDir, customDirs = []) {
+  const root = resolve(rootDir)
   const dirs = [...new Set([...DEFAULT_SKILL_DIRS, ...customDirs])]
   const skills = []
 
   for (const dir of dirs) {
-    const fullPath = resolve(rootDir, dir)
+    const fullPath = resolve(root, dir)
     try {
-      const found = await walkDir(fullPath, rootDir)
+      const found = await walkDir(fullPath, root)
       skills.push(...found)
     } catch (e) {
       if (e.code !== 'ENOENT') throw e
     }
   }
 
-  return skills
+  return dedupe(skills)
 }
 
 async function walkDir(dir, rootDir) {
@@ -46,12 +51,25 @@ async function walkDir(dir, rootDir) {
     } else if (entry.isFile() && entry.name.endsWith('.md')) {
       skills.push({
         path: fullPath,
-        relativePath: fullPath.slice(rootDir.length + 1),
-        dir: dir.slice(rootDir.length + 1),
+        relativePath: relative(rootDir, fullPath),
+        dir: relative(rootDir, dir),
       })
     }
   }
   return skills
+}
+
+/**
+ * Two configured directories can resolve to the same file
+ * (`--dir skills` plus the default `skills`), and a finding reported twice for
+ * one file is noise.
+ */
+function dedupe(skills) {
+  const byPath = new Map()
+  for (const skill of skills) {
+    if (!byPath.has(skill.path)) byPath.set(skill.path, skill)
+  }
+  return [...byPath.values()]
 }
 
 /**

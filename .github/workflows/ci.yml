@@ -1,0 +1,130 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    name: Test (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        node: [20, 22, 24]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint (zero-dependency + syntax)
+        run: npm run lint
+
+      - name: Run tests
+        run: npm test
+
+  check-skills:
+    name: Check own skills
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      # Installing from the packed tarball proves the published package works,
+      # not just the checkout. The lockfile has no dependencies, so the tarball
+      # is self-contained.
+      - name: Install skillclash from its own tarball
+        run: npm pack && npm install -g ./iamtatenda-skillclash-*.tgz
+
+      # The fixtures are deliberately dirty, so the expected result is exit 1:
+      # 30 findings, 4 critical. A clean exit here would mean the detectors
+      # stopped working.
+      - name: Run skillclash on fixtures (expects findings)
+        run: |
+          skillclash check --root . --dir fixtures --fail-on critical --format compact
+          test $? -eq 1
+
+      # Dogfooding: analyze the repository's own skill files. Today there are
+      # none, which exits 2; --allow-empty says that is fine.
+      - name: Run skillclash on self
+        run: skillclash check --root . --allow-empty --fail-on high
+
+  action-test:
+    name: Test GitHub Action
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Run skillclash action
+        id: skillclash
+        uses: ./
+        with:
+          dirs: fixtures
+          fail-on: high
+        continue-on-error: true
+
+      - name: Check action outputs
+        run: |
+          echo "findings: ${{ steps.skillclash.outputs.findings }}"
+          echo "exit-code: ${{ steps.skillclash.outputs.exit-code }}"
+          test -f "${{ steps.skillclash.outputs.sarif }}"
+          test -f "${{ steps.skillclash.outputs.json }}"
+          test "${{ steps.skillclash.outputs.exit-code }}" = "1"
+
+      - name: Upload SARIF
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: ${{ steps.skillclash.outputs.sarif }}
+          category: skillclash
+
+  publish:
+    name: Publish to npm
+    needs: [test, check-skills, action-test]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.NPM_TOKEN != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    environment: npm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Check package contents before publishing
+        run: |
+          npm pack
+          tar -tzf iamtatenda-skillclash-*.tgz
+
+      - name: Publish to npm
+        run: npm publish --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

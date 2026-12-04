@@ -12,8 +12,9 @@
     "node": ">=20"
   },
   "scripts": {
-    "test": "node --test test/**/*.test.js",
-    "lint": "echo 'no linter configured'",
+    "test": "node --test \"test/**/*.test.js\"",
+    "lint": "node scripts/lint.js",
+    "selfcheck": "node src/index.js check --root . --dir fixtures --fail-on none --format compact",
     "check": "node src/index.js check"
   },
   "keywords": [

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { fileURLToPath } from 'node:url'
 import { dirname, resolve } from 'node:path'
-import { walkSkills } from './utils/walk.js'
+import { walkSkills, DEFAULT_SKILL_DIRS } from './utils/walk.js'
 import { parseSkills } from './parse/index.js'
 import { detectCollisions } from './detect/collisions.js'
 import { detectTokenBudget } from './detect/tokens.js'
@@ -16,11 +16,26 @@ const __dirname = dirname(__filename)
 
 const VERSION = '0.1.0'
 
+// Severity names accepted by --fail-on, most severe first.
+const FAIL_LEVELS = ['critical', 'high', 'medium', 'low', 'none']
+
+const FORMATS = ['human', 'json', 'sarif', 'compact']
+
+/** A bad invocation, as opposed to a bug while analyzing. Reported as exit 2. */
+class UsageError extends Error {}
+
 async function main() {
   const args = process.argv.slice(2)
   const command = args[0] || 'check'
 
-  const options = parseOptions(args.slice(1))
+  let options
+  try {
+    options = parseOptions(args.slice(1))
+  } catch (error) {
+    console.error(`${error.message}`)
+    console.error('Run `skillclash help` for the option list.')
+    process.exit(2)
+  }
 
   try {
     switch (command) {
@@ -44,7 +59,6 @@ async function main() {
         break
       case 'version':
       case '--version':
-      case '-v':
         console.log(VERSION)
         break
       case 'help':
@@ -55,7 +69,7 @@ async function main() {
       default:
         console.error(`Unknown command: ${command}`)
         printHelp()
-        process.exit(1)
+        process.exit(2)
     }
   } catch (error) {
     console.error(`Error: ${error.message}`)
@@ -79,6 +93,9 @@ function parseOptions(args) {
     verbose: false,
     color: true,
     failOn: 'high', // critical, high, medium, low, none
+    // A repository with no skill files is a legitimate state (a project that
+    // dropped its skills), just not one that should read as "all clear".
+    allowEmpty: false,
   }
 
   for (let i = 0; i < args.length; i++) {
@@ -102,24 +119,25 @@ function parseOptions(args) {
         break
       case '--threshold':
       case '-t':
-        options.threshold = parseFloat(args[++i])
+        options.threshold = numberArg(args, ++i, '--threshold')
         break
       case '--token-budget':
-        options.tokenBudget = parseInt(args[++i], 10)
+        options.tokenBudget = numberArg(args, ++i, '--token-budget')
         break
       case '--per-skill-budget':
-        options.perSkillBudget = parseInt(args[++i], 10)
+        options.perSkillBudget = numberArg(args, ++i, '--per-skill-budget')
         break
       case '--no-body':
         options.includeBody = false
         break
       case '--multiplier':
-        options.multiplier = parseFloat(args[++i])
+        options.multiplier = numberArg(args, ++i, '--multiplier')
         break
       case '--agents':
         options.targetAgents = args[++i].split(',')
         break
       case '--verbose':
+      case '-v':
         options.verbose = true
         break
       case '--no-color':
@@ -128,25 +146,89 @@ function parseOptions(args) {
       case '--fail-on':
         options.failOn = args[++i]
         break
+      case '--allow-empty':
+        options.allowEmpty = true
+        break
+      default:
+        // A mistyped flag in CI silently changes a gate into a no-op, which is
+        // worse than refusing to run: `--trshold 0.9` would scan at the default
+        // threshold and report green.
+        throw new UsageError(`Unknown option: ${arg}`)
     }
+  }
+
+  if (!FAIL_LEVELS.includes(options.failOn)) {
+    throw new UsageError(`Invalid --fail-on "${options.failOn}" (expected: ${FAIL_LEVELS.join(', ')})`)
+  }
+
+  if (!FORMATS.includes(options.format)) {
+    throw new UsageError(`Invalid --format "${options.format}" (expected: ${FORMATS.join(', ')})`)
+  }
+
+  if (options.threshold <= 0 || options.threshold > 1) {
+    throw new UsageError(`Invalid --threshold ${options.threshold} (expected a number in 0-1)`)
+  }
+  if (options.tokenBudget <= 0 || options.perSkillBudget <= 0) {
+    throw new UsageError('Budgets must be positive numbers')
+  }
+  if (options.multiplier <= 0) {
+    throw new UsageError('--multiplier must be a positive number')
+  }
+  if (options.targetAgents.some(a => !a.trim())) {
+    throw new UsageError('--agents must be a comma-separated list of agent names')
   }
 
   return options
 }
 
+/**
+ * Read a numeric flag value, refusing a value that is not a number.
+ *
+ * parseFloat leaves NaN behind, and every comparison against NaN is false: a
+ * mistyped budget would silently report the run as clean, which is the worst
+ * outcome for a CI gate.
+ */
+function numberArg(args, index, flag) {
+  const raw = args[index]
+  const value = Number(raw)
+  if (raw === undefined || raw.trim() === '' || !Number.isFinite(value)) {
+    throw new UsageError(`Invalid ${flag} "${raw ?? ''}" (expected a number)`)
+  }
+  return value
+}
+
+/**
+ * Load and parse every skill under the configured roots.
+ *
+ * Returns null when nothing was found. A checker that scanned zero files is not
+ * a pass — it means the paths are wrong or the skills moved — so callers exit 2
+ * unless the run explicitly opted in to an empty repository with --allow-empty.
+ */
 async function loadSkills(options) {
   const skillFiles = await walkSkills(options.root, options.dirs)
   if (skillFiles.length === 0) {
-    console.warn('No skill files found. Check --dir or --root options.')
-    return []
+    console.warn(
+      `No skill files found under ${options.root} in: ${[...DEFAULT_SKILL_DIRS, ...options.dirs].join(', ')}`
+    )
+    return null
   }
-  const skills = await parseSkills(skillFiles, options.root)
-  return skills
+  return parseSkills(skillFiles, options.root)
+}
+
+/**
+ * Exit status contract:
+ *   0 - checked, nothing at or above --fail-on (or an empty run was allowed)
+ *   1 - checked, findings at or above --fail-on
+ *   2 - nothing was checked at all
+ */
+function exitStatus(skills, findings, options) {
+  if (skills === null) return options.allowEmpty ? 0 : 2
+  return shouldFailOn(findings, options.failOn) ? 1 : 0
 }
 
 async function runCheck(options) {
   const skills = await loadSkills(options)
-  if (skills.length === 0) return
+  if (skills === null) process.exit(exitStatus(skills, [], options))
 
   const allFindings = []
 
@@ -165,21 +247,20 @@ async function runCheck(options) {
   await outputFindings(allFindings, skills, options)
 
   // Exit code based on fail-on
-  const shouldFail = shouldFailOn(allFindings, options.failOn)
-  process.exit(shouldFail ? 1 : 0)
+  process.exit(exitStatus(skills, allFindings, options))
 }
 
 async function runCollisions(options) {
   const skills = await loadSkills(options)
-  if (skills.length === 0) return
+  if (skills === null) process.exit(exitStatus(skills, [], options))
   const findings = detectCollisions(skills, { threshold: options.threshold })
   await outputFindings(findings, skills, options)
-  process.exit(shouldFailOn(findings, options.failOn) ? 1 : 0)
+  process.exit(exitStatus(skills, findings, options))
 }
 
 async function runTokens(options) {
   const skills = await loadSkills(options)
-  if (skills.length === 0) return
+  if (skills === null) process.exit(exitStatus(skills, [], options))
   const findings = detectTokenBudget(skills, {
     budget: options.tokenBudget,
     perSkillBudget: options.perSkillBudget,
@@ -187,28 +268,28 @@ async function runTokens(options) {
     multiplier: options.multiplier,
   })
   await outputFindings(findings, skills, options)
-  process.exit(shouldFailOn(findings, options.failOn) ? 1 : 0)
+  process.exit(exitStatus(skills, findings, options))
 }
 
 async function runSecurity(options) {
   const skills = await loadSkills(options)
-  if (skills.length === 0) return
+  if (skills === null) process.exit(exitStatus(skills, [], options))
   const findings = detectAllSecurityIssues(skills)
   await outputFindings(findings, skills, options)
-  process.exit(shouldFailOn(findings, options.failOn) ? 1 : 0)
+  process.exit(exitStatus(skills, findings, options))
 }
 
 async function runCompat(options) {
   const skills = await loadSkills(options)
-  if (skills.length === 0) return
+  if (skills === null) process.exit(exitStatus(skills, [], options))
   const findings = checkCompatibility(skills, { targetAgents: options.targetAgents })
   await outputFindings(findings, skills, options)
-  process.exit(shouldFailOn(findings, options.failOn) ? 1 : 0)
+  process.exit(exitStatus(skills, findings, options))
 }
 
 async function runMatrix(options) {
   const skills = await loadSkills(options)
-  if (skills.length === 0) return
+  if (skills === null) process.exit(exitStatus(skills, [], options))
   const matrix = generateCompatMatrix(skills, { targetAgents: options.targetAgents })
   const output = JSON.stringify(matrix, null, 2)
   if (options.output) {
@@ -223,7 +304,7 @@ async function outputFindings(findings, skills, options) {
 
   switch (options.format) {
     case 'sarif':
-      output = JSON.stringify(toSARIF(findings), null, 2)
+      output = JSON.stringify(toSARIF(findings, { textByPath: skillTextMap(skills) }), null, 2)
       break
     case 'json':
       output = JSON.stringify(toJSON(findings, { skills }), null, 2)
@@ -244,6 +325,21 @@ async function outputFindings(findings, skills, options) {
   } else {
     console.log(output)
   }
+}
+
+/**
+ * relativePath -> raw file text, keyed both raw and with forward slashes so
+ * reporters can look up the source line for any finding regardless of how the
+ * platform spelled the path.
+ */
+function skillTextMap(skills) {
+  const map = new Map()
+  for (const skill of skills) {
+    const key = skill.relativePath || skill.path
+    map.set(key, skill.raw)
+    map.set(key.replace(/\\/g, '/').replace(/^\.\//, ''), skill.raw)
+  }
+  return map
 }
 
 function shouldFailOn(findings, failOn) {
@@ -282,8 +378,14 @@ Options:
       --multiplier <num>      Token estimation multiplier (default: 1.0)
       --agents <list>         Comma-separated target agents (default: all)
       --fail-on <level>       Fail on severity: critical, high, medium, low, none (default: high)
+      --allow-empty           Exit 0 when the repository has no skill files
   -v, --verbose               Verbose output
       --no-color              Disable colored output
+
+Exit codes:
+  0  checked, nothing at or above --fail-on
+  1  checked, findings at or above --fail-on
+  2  bad usage, or nothing was scanned (see --allow-empty)
 
 Examples:
   skillclash check
@@ -295,4 +397,8 @@ Examples:
 `)
 }
 
-main()
+// Only run when this file is the entry point. Importing the package from
+// another program must not parse that program's argv or exit its process.
+if (process.argv[1] && resolve(process.argv[1]) === __filename) {
+  main()
+}

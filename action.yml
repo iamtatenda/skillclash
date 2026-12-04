@@ -4,17 +4,13 @@ author: 'Tatenda Chiri <tatechiri2007@gmail.com>'
 
 inputs:
   root:
-    description: 'Root directory to scan for skills'
+    description: 'Repository-relative directory to scan from'
     required: false
     default: '.'
   dirs:
-    description: 'Additional skill directories (comma-separated)'
+    description: 'Extra skill directories to scan (comma-separated). Standard locations are always scanned.'
     required: false
     default: ''
-  format:
-    description: 'Output format'
-    required: false
-    default: 'sarif'
   threshold:
     description: 'Collision similarity threshold (0-1)'
     required: false
@@ -27,31 +23,139 @@ inputs:
     description: 'Per-skill token budget'
     required: false
     default: '500'
+  agents:
+    description: 'Target agents for the compatibility matrix (comma-separated)'
+    required: false
+    default: ''
   fail-on:
-    description: 'Fail on severity level'
+    description: 'Fail the job on this severity or worse: critical, high, medium, low, none'
     required: false
     default: 'high'
+  allow-empty:
+    description: 'Pass instead of error when the repository contains no skill files'
+    required: false
+    default: 'false'
+  upload-sarif:
+    description: 'Upload the SARIF report to GitHub Code Scanning (needs security-events: write)'
+    required: false
+    default: 'true'
   args:
-    description: 'Additional CLI arguments'
+    description: 'Extra CLI arguments appended verbatim'
     required: false
     default: ''
 
 outputs:
   sarif:
-    description: 'Path to SARIF output file'
-    value: ${{ runner.temp }}/skillclash-results.sarif
+    description: 'Path to the SARIF report'
+    value: ${{ steps.analyze.outputs.sarif }}
   json:
-    description: 'Path to JSON output file'
-    value: ${{ runner.temp }}/skillclash-results.json
+    description: 'Path to the JSON report'
+    value: ${{ steps.analyze.outputs.json }}
+  findings:
+    description: 'Number of findings'
+    value: ${{ steps.analyze.outputs.findings }}
   exit-code:
-    description: 'Exit code (0=pass, 1=fail)'
-    value: ${{ steps.run.outputs.exit-code }}
+    description: 'Analyzer exit code (0 = pass, 1 = findings at or above --fail-on)'
+    value: ${{ steps.analyze.outputs.exit-code }}
 
+# Composite rather than a bundled JavaScript action for two reasons: this
+# project promises zero dependencies, and a JavaScript action would need
+# @actions/core plus a bundling step to produce dist/. Composite runs the CLI
+# that already exists, from the checkout, with no build artifacts.
 runs:
-  using: 'node20'
-  main: 'dist/action.js'
-  pre: 'dist/prepare.js'
-  post: 'dist/cleanup.js'
+  using: 'composite'
+  steps:
+    - name: Check Node.js version
+      shell: bash
+      run: |
+        major=$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)
+        if [ "$major" -lt 20 ]; then
+          echo "::error::skillclash requires Node.js 20 or newer (found: $major). Add an actions/setup-node step before this one."
+          exit 1
+        fi
+
+    - name: Analyze skills
+      id: analyze
+      shell: bash
+      run: |
+        set +e
+        CLI="${GITHUB_ACTION_PATH}/src/index.js"
+        OUT="${RUNNER_TEMP:-/tmp}/skillclash"
+        mkdir -p "$OUT"
+
+        common=( --root "${{ inputs.root }}" --threshold "${{ inputs.threshold }}" \
+                 --token-budget "${{ inputs.token-budget }}" \
+                 --per-skill-budget "${{ inputs.per-skill-budget }}" )
+
+        # Without a skill file the analyzer scanned nothing, which is not a pass.
+        # The input says whether that empty repository should be tolerated.
+        if [ "${{ inputs.allow-empty }}" = "true" ]; then
+          common+=( --allow-empty )
+        fi
+
+        if [ -n "${{ inputs.dirs }}" ]; then
+          IFS=',' read -ra extra <<< "${{ inputs.dirs }}"
+          for d in "${extra[@]}"; do
+            d="$(echo "$d" | xargs)"
+            [ -n "$d" ] && common+=( --dir "$d" )
+          done
+        fi
+
+        if [ -n "${{ inputs.agents }}" ]; then
+          common+=( --agents "${{ inputs.agents }}" )
+        fi
+
+        # Extra arguments are appended last so they can override the above.
+        read -ra extra_args <<< "${{ inputs.args }}"
+        common+=("${extra_args[@]}")
+
+        # Log every finding, whatever the fail-on level.
+        node "$CLI" check "${common[@]}" --format human --fail-on none
+
+        # SARIF and JSON always land in RUNNER_TEMP for the outputs.
+        node "$CLI" check "${common[@]}" --format sarif --output "$OUT/results.sarif"
+        exit_code=$?
+        node "$CLI" check "${common[@]}" --format json --output "$OUT/results.json"
+
+        findings=$(node --input-type=module -e "
+          import { readFileSync } from 'node:fs';
+          const report = JSON.parse(readFileSync(process.argv[1], 'utf8'));
+          console.log(report.summary.total);
+        " "$OUT/results.json" 2>/dev/null || echo 0)
+
+        {
+          echo "sarif=$OUT/results.sarif"
+          echo "json=$OUT/results.json"
+          echo "findings=$findings"
+          echo "exit-code=$exit_code"
+        } >> "$GITHUB_OUTPUT"
+
+        echo "skillclash: $findings finding(s), exit code $exit_code"
+        exit "$exit_code"
+      continue-on-error: true
+
+    - name: Upload SARIF to GitHub Code Scanning
+      id: upload-sarif
+      if: inputs.upload-sarif == 'true' && steps.analyze.outputs.sarif != ''
+      continue-on-error: true
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ steps.analyze.outputs.sarif }}
+        category: skillclash
+
+    - name: Report upload problems
+      if: inputs.upload-sarif == 'true' && steps.upload-sarif.outcome == 'failure'
+      shell: bash
+      run: |
+        echo "::warning::SARIF upload failed. GitHub Code Scanning needs \`security-events: write\` on the workflow, and the findings must reference files inside this repository."
+        echo "::warning::The report is still available at ${{ steps.analyze.outputs.sarif }} on this runner."
+
+    - name: Fail on findings
+      if: steps.analyze.outputs.exit-code != '' && steps.analyze.outputs.exit-code != '0'
+      shell: bash
+      run: |
+        echo "::error::skillclash found ${{ steps.analyze.outputs.findings }} issue(s) at or above the '${{ inputs.fail-on }}' level."
+        exit 1
 
 branding:
   icon: 'shield'

@@ -11,7 +11,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      packages: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -23,16 +22,19 @@ jobs:
           node-version: 20
           registry-url: 'https://registry.npmjs.org'
 
-      - name: Install dependencies
-        run: npm ci
-
       - name: Run tests
         run: npm test
+
+      - name: Run lint
+        run: npm run lint
 
       - name: Build package
         run: npm pack
 
+      # Scoped packages publish as private by default; --access public makes the
+      # published tarball installable without an npm org subscription.
       - name: Publish to npm
+        if: secrets.NPM_TOKEN != ''
         run: npm publish --access public
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -41,7 +43,9 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          # npm pack names the tarball <scope>-<name>-<version>.tgz with the @
+          # stripped, so @iamtatenda/skillclash packs as iamtatenda-skillclash-*.
           files: |
-            skillclash-*.tgz
+            iamtatenda-skillclash-*.tgz
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -4,3 +4,8 @@ dist/
 coverage/
 .DS_Store
 *.log
+
+# Local analysis scratch (reports, SARIF dumps) and the temp fixture roots the
+# CLI tests create under test/.
+.scratch/
+test/.tmp-*/
