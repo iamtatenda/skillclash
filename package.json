@@ -1,0 +1,45 @@
+{
+  "name": "@iamtatenda/skillclash",
+  "version": "0.1.0",
+  "description": "Static analyzer for SKILL.md agent skills — routing collision detector, token budget enforcer, security linter, cross-agent compatibility matrix",
+  "type": "module",
+  "main": "src/index.js",
+  "bin": {
+    "skillclash": "./src/index.js",
+    "skill-doctor": "./src/index.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test test/**/*.test.js",
+    "lint": "echo 'no linter configured'",
+    "check": "node src/index.js check"
+  },
+  "keywords": [
+    "skill",
+    "skill-md",
+    "agent",
+    "claude-code",
+    "github-actions",
+    "static-analysis",
+    "linter",
+    "collision-detection",
+    "token-budget",
+    "security"
+  ],
+  "author": "Tatenda Chiri <tatechiri2007@gmail.com>",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/iamtatenda/skillclash.git"
+  },
+  "bugs": {
+    "url": "https://github.com/iamtatenda/skillclash/issues"
+  },
+  "homepage": "https://github.com/iamtatenda/skillclash#readme",
+  "files": [
+    "src/",
+    "action.yml"
+  ]
+}

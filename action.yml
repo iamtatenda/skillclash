@@ -1,0 +1,58 @@
+name: 'SkillClash'
+description: 'Static analyzer for SKILL.md agent skills — routing collision detector, token budget enforcer, security linter, cross-agent compatibility matrix'
+author: 'Tatenda Chiri <tatechiri2007@gmail.com>'
+
+inputs:
+  root:
+    description: 'Root directory to scan for skills'
+    required: false
+    default: '.'
+  dirs:
+    description: 'Additional skill directories (comma-separated)'
+    required: false
+    default: ''
+  format:
+    description: 'Output format'
+    required: false
+    default: 'sarif'
+  threshold:
+    description: 'Collision similarity threshold (0-1)'
+    required: false
+    default: '0.35'
+  token-budget:
+    description: 'Global token budget'
+    required: false
+    default: '500'
+  per-skill-budget:
+    description: 'Per-skill token budget'
+    required: false
+    default: '500'
+  fail-on:
+    description: 'Fail on severity level'
+    required: false
+    default: 'high'
+  args:
+    description: 'Additional CLI arguments'
+    required: false
+    default: ''
+
+outputs:
+  sarif:
+    description: 'Path to SARIF output file'
+    value: ${{ runner.temp }}/skillclash-results.sarif
+  json:
+    description: 'Path to JSON output file'
+    value: ${{ runner.temp }}/skillclash-results.json
+  exit-code:
+    description: 'Exit code (0=pass, 1=fail)'
+    value: ${{ steps.run.outputs.exit-code }}
+
+runs:
+  using: 'node20'
+  main: 'dist/action.js'
+  pre: 'dist/prepare.js'
+  post: 'dist/cleanup.js'
+
+branding:
+  icon: 'shield'
+  color: 'blue'
